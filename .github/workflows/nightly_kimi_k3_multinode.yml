@@ -12,7 +12,8 @@ permissions:
 env:
   SUBMITTER_URL: http://rayjob-submitter.ci-system.svc.cluster.local
   IMAGE: swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/ascend-ci/verl/verl:latest-vllm-a3-ubuntu
-  # Four worker nodes: two trainer nodes + two rollout nodes (16 NPU each).
+  # Four worker nodes (16 NPU each), all used by the synchronous hybrid
+  # trainer/rollout engine (FSDP=64 / EP=16 / rollout TP=16).
   WORKER_REPLICAS: "4"
   # Shared-cache paths visible to the runner, the RayJob submitter pod and all
   # worker pods. The source checkpoint is ModelScope-native; the training script
@@ -23,7 +24,7 @@ env:
 jobs:
   kimi-k3-rayjob-e2e:
     if: github.repository_owner == 'verl-project'
-    name: E2E Kimi-K3 RayJob multinode (2 train + 2 rollout, 93 layers)
+    name: E2E Kimi-K3 RayJob multinode (4 nodes sync, 93 layers)
     runs-on: linux-aarch64-a3-8
     timeout-minutes: 240
     container:
@@ -388,7 +389,7 @@ jobs:
           env_json="$(jq -n \
             --arg model "${KIMI_MODEL_PATH}" \
             --arg train "${KIMI_TRAIN_FILE}" \
-            '{KIMI_MODEL_PATH:$model, KIMI_TRAIN_FILE:$train, EXPECTED_WORKERS:"4", NNODES:"4", TRAINER_NNODES:"2", ROLLOUT_NNODES:"2"}')"
+            '{KIMI_MODEL_PATH:$model, KIMI_TRAIN_FILE:$train, EXPECTED_WORKERS:"4", NNODES:"4", NPUS_PER_NODE:"16"}')"
 
           patches_json='[
             {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/cpu","value":"64"},
