@@ -3,8 +3,9 @@
 #
 # Mirrors examples/ray_start_4nodes_a3.sh from the Kimi-K3 patch, but reuses
 # the Ray cluster created by KubeRay instead of starting Ray itself. All
-# training settings are left to the patched release script:
-#   $SCRIPT_DIR/run_kimi_k3_fsdpturbo.sh
+# training settings are left to the patched release script created by
+# verl.patch:
+#   $REPO_ROOT/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh
 #
 # The only CI-specific changes are:
 #   - build the multi-repo layout expected by the release script
@@ -15,18 +16,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-REPO_ROOT="$(cd -- "$SCRIPT_DIR/../../.." && pwd -P)"
+REPO_ROOT="${KIMI_REPO_ROOT:-$(cd -- "$SCRIPT_DIR/../../.." && pwd -P)}"
 ROOT="${KIMI_BACKEND_ROOT:-/root/.cache/cicd_test/kimi_backend}"
 
 # ── Multi-repo layout expected by run_kimi_k3_fsdpturbo.sh ──────────────
 mkdir -p "$ROOT/models" "$ROOT/.runtime-site" "$ROOT/runs" "$ROOT/logs" "$ROOT/rollout_dump"
 ln -sfnT "$REPO_ROOT" "$ROOT/verl"
 SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')"
-ln -sfnT "$SITE_PACKAGES" "$ROOT/FSDPTurbo"
+FSDP_BACKEND_ROOT="${KIMI_FSDP_BACKEND_ROOT:-$SITE_PACKAGES}"
+VLLM_ASCEND_BACKEND_ROOT="${KIMI_VLLM_ASCEND_BACKEND_ROOT:-$SITE_PACKAGES}"
+ln -sfnT "$FSDP_BACKEND_ROOT" "$ROOT/FSDPTurbo"
 ln -sfnT "$SITE_PACKAGES" "$ROOT/vllm"
-ln -sfnT "$SITE_PACKAGES" "$ROOT/vllm-ascend"
+ln -sfnT "$VLLM_ASCEND_BACKEND_ROOT" "$ROOT/vllm-ascend"
 
-TRAINER="$SCRIPT_DIR/run_kimi_k3_fsdpturbo.sh"
+TRAINER="$REPO_ROOT/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh"
 [[ -f "$TRAINER" ]] || { echo "Missing trainer: $TRAINER" >&2; exit 1; }
 
 # ── Environment (same as ray_start_4nodes_a3.sh) ────────────────────────

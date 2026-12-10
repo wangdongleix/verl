@@ -36,6 +36,56 @@ jobs:
           fetch-depth: 0
           clean: true
 
+      - name: Apply Kimi-K3 patches
+        run: |
+          set -euxo pipefail
+          rm -rf /tmp/verl-ascend-recipe
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/verl-project/verl-ascend-recipe.git /tmp/verl-ascend-recipe
+          git -C /tmp/verl-ascend-recipe sparse-checkout set Kimi-K3/patch
+          PATCH_DIR=/tmp/verl-ascend-recipe/Kimi-K3/patch
+          ls -l "$PATCH_DIR"
+
+          apply_patch() {
+              local root="$1" patch="$2"
+              if git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+                  if ! git -C "$root" apply --3way --whitespace=nowarn "$patch"; then
+                      echo "git apply failed in $root; retrying with patch -p1" >&2
+                      patch -p1 -d "$root" --forward --batch --fuzz=3 < "$patch"
+                  fi
+              else
+                  patch -p1 -d "$root" --forward --batch --fuzz=3 < "$patch"
+              fi
+          }
+
+          # verl: apply to the checked-out workspace.
+          apply_patch "$GITHUB_WORKSPACE" "$PATCH_DIR/verl.patch"
+
+          # FSDPTurbo / vllm-ascend: apply to the source roots in the image.
+          FSDP_ROOT="${FSDP_TURBO_ROOT:-$(python3 -c 'import pathlib, fsdp_turbo; print(pathlib.Path(fsdp_turbo.__file__).parent.parent)')}"
+          VLLM_ASCEND_ROOT="${VLLM_ASCEND_PATH:-$(python3 -c 'import pathlib, vllm_ascend; print(pathlib.Path(vllm_ascend.__file__).parent.parent)')}"
+          echo "FSDP_ROOT=$FSDP_ROOT"
+          echo "VLLM_ASCEND_ROOT=$VLLM_ASCEND_ROOT"
+
+          apply_patch "$FSDP_ROOT" "$PATCH_DIR/fsdpturbo.patch"
+          apply_patch "$VLLM_ASCEND_ROOT" "$PATCH_DIR/vllm-ascend.patch"
+
+          # RayJob pods run in separate containers, so publish the patched
+          # packages through the shared cache instead of site-packages.
+          rm -rf /root/.cache/cicd_test/FSDPTurbo /root/.cache/cicd_test/vllm-ascend
+          mkdir -p /root/.cache/cicd_test/FSDPTurbo /root/.cache/cicd_test/vllm-ascend
+          cp -a "$FSDP_ROOT/fsdp_turbo" /root/.cache/cicd_test/FSDPTurbo/
+          cp -a "$VLLM_ASCEND_ROOT/vllm_ascend" /root/.cache/cicd_test/vllm-ascend/
+          chmod -R 777 /root/.cache/cicd_test/FSDPTurbo /root/.cache/cicd_test/vllm-ascend
+
+          test -f "$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/prepare_kimi_k3_model.py"
+          grep -q "enable_mc2_hierarchy_comm" \
+            "$GITHUB_WORKSPACE/examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdpturbo.sh" || {
+              echo "verl.patch did not produce the patched run_kimi_k3_fsdpturbo.sh" >&2
+              echo "Check the checkout base: the patch expects the verl main baseline." >&2
+              exit 1
+          }
+
       - name: Copy checkout to shared cache
         run: |
           rm -rf /root/.cache/cicd_test/verl
@@ -202,161 +252,6 @@ jobs:
           chmod +x /root/.cache/cicd_test/submit_and_wait_rayjob.sh
           cat /root/.cache/cicd_test/submit_and_wait_rayjob.sh
 
-      - name: Prepare Kimi-K3 multinode testing helper
-        run: |
-          cat > /root/.cache/cicd_test/run_kimi_k3_multinode_testing.sh <<'EOF'
-          #!/usr/bin/env bash
-          set -euxo pipefail
-
-          CACHE_REPO=${CACHE_REPO:-/root/.cache/cicd_test/verl}
-          WORK_REPO=${WORK_REPO:-/verl}
-          EXPECTED_WORKERS=${EXPECTED_WORKERS:-4}
-          KIMI_MODEL_PATH=${KIMI_MODEL_PATH:-/root/.cache/modelscope/hub/models/wangdongleix/Kimi-K3-expert16-top8-100B-CountBenchQA}
-          KIMI_TRAIN_FILE=${KIMI_TRAIN_FILE:-/root/.cache/modelscope/hub/datasets/wangdongleix/CountBenchQA/train_448.parquet}
-
-          script_path=""
-          script_args=()
-
-          while [[ $# -gt 0 ]]; do
-              case "$1" in
-                  --script-path)
-                      script_path="${2:?--script-path requires a value}"
-                      shift 2
-                      ;;
-                  *)
-                      script_args+=("$1")
-                      shift
-                      ;;
-              esac
-          done
-
-          if [[ -z "${script_path}" ]]; then
-              echo "--script-path is required" >&2
-              exit 1
-          fi
-
-          if [[ ! -d "${CACHE_REPO}" ]]; then
-              echo "${CACHE_REPO} does not exist" >&2
-              exit 1
-          fi
-
-          copy_repo() {
-              rm -rf "${WORK_REPO}"
-              mkdir -p "${WORK_REPO}"
-              cp -a "${CACHE_REPO}/." "${WORK_REPO}/"
-          }
-
-          install_repo() {
-              if ! command -v uv >/dev/null 2>&1; then
-                  curl -LsSf https://astral.sh/uv/install.sh | sh
-                  source "$HOME/.local/bin/env"
-              fi
-
-              export PATH="$HOME/.local/bin:$PATH"
-
-              cd "${WORK_REPO}"
-              uv pip list --system
-              uv pip install --system --no-deps -e "${WORK_REPO}"
-              uv pip list --system
-          }
-
-          copy_repo
-          install_repo
-
-          python3 - <<'PY'
-          import os
-          import socket
-          import subprocess
-          import ray
-          from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
-
-          CACHE_REPO = os.environ.get("CACHE_REPO", "/root/.cache/cicd_test/verl")
-          WORK_REPO = os.environ.get("WORK_REPO", "/verl")
-          EXPECTED_WORKERS = int(os.environ.get("EXPECTED_WORKERS", "4"))
-          MODEL_PATH = os.environ.get("KIMI_MODEL_PATH", "")
-          TRAIN_FILE = os.environ.get("KIMI_TRAIN_FILE", "")
-
-          def run_cmd(cmd: str) -> None:
-              print(f"\n===== RUN: {cmd} =====", flush=True)
-              subprocess.run(cmd, shell=True, executable="/bin/bash", check=True)
-
-          @ray.remote(num_cpus=1)
-          def setup_worker() -> str:
-              hostname = socket.gethostname()
-              print(f"===== Worker setup starts on {hostname} =====", flush=True)
-
-              run_cmd('cat /usr/local/Ascend/ascend-toolkit/latest/"$(uname -i)"-linux/ascend_toolkit_install.info')
-              run_cmd("npu-smi info")
-              run_cmd(
-                  f"""
-                  rm -rf {WORK_REPO}
-                  mkdir -p {WORK_REPO}
-                  ls -l {CACHE_REPO}
-                  cp -a {CACHE_REPO}/. {WORK_REPO}/
-
-                  if ! command -v uv >/dev/null 2>&1; then
-                      curl -LsSf https://astral.sh/uv/install.sh | sh
-                      source "$HOME/.local/bin/env"
-                  fi
-
-                  export PATH="$HOME/.local/bin:$PATH"
-
-                  cd {WORK_REPO}
-                  uv pip list --system
-                  uv pip install --system --no-deps -e {WORK_REPO}
-                  uv pip list --system
-
-                  test -f "{MODEL_PATH}/config.json"
-                  test -f "{TRAIN_FILE}"
-                  ls -l "{MODEL_PATH}" | head
-                  ls -l "{TRAIN_FILE}"
-                  """
-              )
-
-              print(f"===== Worker setup finished on {hostname} =====", flush=True)
-              return hostname
-
-          ray.init(address="auto")
-
-          worker_nodes = []
-          for node in ray.nodes():
-              if not node.get("Alive", False):
-                  continue
-              if float(node.get("Resources", {}).get("CPU", 0)) > 0:
-                  worker_nodes.append(node)
-
-          print("===== Ray alive worker nodes =====", flush=True)
-          for node in worker_nodes:
-              print(
-                  {
-                      "NodeID": node["NodeID"],
-                      "NodeManagerAddress": node.get("NodeManagerAddress"),
-                      "Resources": node.get("Resources"),
-                  },
-                  flush=True,
-              )
-
-          if len(worker_nodes) != EXPECTED_WORKERS:
-              raise RuntimeError(f"Expected {EXPECTED_WORKERS} workers, found {len(worker_nodes)}")
-
-          refs = [
-              setup_worker.options(
-                  scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=node["NodeID"], soft=False)
-              ).remote()
-              for node in worker_nodes
-          ]
-
-          print(f"===== Worker setup completed on: {ray.get(refs)} =====", flush=True)
-          PY
-
-          cd "${WORK_REPO}"
-          bash "${script_path}" "${script_args[@]}"
-          rm -rf "$HOME/ckpts"
-          EOF
-          sed -i 's/^          //' /root/.cache/cicd_test/run_kimi_k3_multinode_testing.sh
-          chmod +x /root/.cache/cicd_test/run_kimi_k3_multinode_testing.sh
-          cat /root/.cache/cicd_test/run_kimi_k3_multinode_testing.sh
-
       - name: Setup and Verify Cluster Network
         run: |
           echo "==== [1/2] Setting up network routing (Injecting K8s CoreDNS) ===="
@@ -381,29 +276,30 @@ jobs:
 
       - name: Run Kimi-K3 multinode RayJob
         run: |
-          args_json='[
-            "--script-path",
-            "/verl/tests/special_npu/nightly_ci_ascend/run_kimi_k3_fsdpturbo_npu_multinode.sh"
-          ]'
+          args_json='[]'
 
           env_json="$(jq -n \
             --arg model "${KIMI_MODEL_PATH}" \
             --arg train "${KIMI_TRAIN_FILE}" \
-            '{KIMI_MODEL_PATH:$model, KIMI_TRAIN_FILE:$train, EXPECTED_WORKERS:"4", NNODES:"4", NPUS_PER_NODE:"16"}')"
+            '{KIMI_MODEL_PATH:$model, KIMI_TRAIN_FILE:$train,
+              KIMI_REPO_ROOT:"/root/.cache/cicd_test/verl",
+              KIMI_FSDP_BACKEND_ROOT:"/root/.cache/cicd_test/FSDPTurbo",
+              KIMI_VLLM_ASCEND_BACKEND_ROOT:"/root/.cache/cicd_test/vllm-ascend",
+              NNODES:"4", NPUS_PER_NODE:"16"}')"
 
           patches_json='[
-            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/cpu","value":"64"},
-            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/memory","value":"512Gi"},
+            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/cpu","value":"128"},
+            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/memory","value":"1024Gi"},
             {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/requests/huawei.com~1ascend-1980","value":"16"},
-            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/cpu","value":"64"},
-            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/memory","value":"512Gi"},
+            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/cpu","value":"128"},
+            {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/memory","value":"1024Gi"},
             {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/containers/0/resources/limits/huawei.com~1ascend-1980","value":"16"},
             {"op":"replace","path":"/spec/rayClusterSpec/workerGroupSpecs/0/template/spec/volumes/1/emptyDir/sizeLimit","value":"128Gi"}
           ]'
 
           /root/.cache/cicd_test/submit_and_wait_rayjob.sh \
             kimi-k3-4node-e2e \
-            /root/.cache/cicd_test/run_kimi_k3_multinode_testing.sh \
+            /root/.cache/cicd_test/verl/tests/special_npu/nightly_ci_ascend/run_kimi_k3_fsdpturbo_npu_multinode.sh \
             "${args_json}" \
             "${env_json}" \
             "${patches_json}"
