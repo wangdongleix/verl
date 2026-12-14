@@ -284,3 +284,19 @@ Source of truth
   exports ``PYTHONPATH``).
 * ``.github/workflows/nightly_ascend.yml``: NPU nightly CI workflow (turbo job
   ``nightlyCI_grpo_qwen3_5_2b_fsdp_turbo_vllm_ascend``, scheduled daily).
+
+Pretrained weight initialization
+--------------------------------
+
+For full-parameter language models, the FSDP2 and FSDP-Turbo engines can
+initialize from local Hugging Face safetensors after sharding. Each rank
+constructs the model with meta parameters, applies the distributed layout,
+and reads the checkpoint slices belonging to its parameters before optimizer
+creation. All ranks need access to the same checkpoint directory. Both single
+files and indexed checkpoints are supported.
+
+Models with matching parameter and buffer names use direct slices. Models
+with packed parameters can provide a ``get_hf_weight_slice_loader`` hook to map
+each local shard to its checkpoint tensors.
+LoRA initialization, value heads, quantized checkpoints, and checkpoints that
+require other Transformers key conversions use the existing pretrained loader.

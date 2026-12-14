@@ -85,6 +85,7 @@ from ..utils import (
     prepare_micro_batches,
 )
 from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
+from .utils.hf_checkpoint import ShardedHFCheckpoint
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -177,6 +178,7 @@ class FSDPEngine(BaseEngine):
         self._is_lora = self.model_config.lora_rank > 0
         # Set in _build_fsdp_module when FSDP2 CPUOffloadPolicy is configured (see #5995).
         self._uses_fsdp2_cpu_offload_policy = False
+        self._hf_checkpoint = None
         # Set by set_rollout_weight_quantizer when the rollout is quantized.
         self._rollout_weight_quantizer = None
 
@@ -264,6 +266,15 @@ class FSDPEngine(BaseEngine):
 
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
+    def _get_sharded_checkpoint(self):
+        if (
+            self.engine_config.strategy in ("fsdp2", "fsdp_turbo")
+            and not self._is_lora
+            and getattr(self.model_config.hf_config, "quantization_config", None) is None
+        ):
+            return ShardedHFCheckpoint.open(self.model_config.local_path)
+        return None
+
     def _build_module(self):
         from verl.utils.tensor.model import get_hf_auto_model_class
         from verl.utils.tensor.torch_dtypes import PrecisionType
@@ -276,22 +287,32 @@ class FSDPEngine(BaseEngine):
 
         torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
-        init_context = get_init_weight_context_manager(
-            use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
+        cfg = self.model_config
+        module = None
+        if cfg.model_type == "language_model":
+            auto_class = get_hf_auto_model_class(hf_config=cfg.hf_config)
+            checkpoint = self._get_sharded_checkpoint()
+            if checkpoint is not None:
+                module = checkpoint.build_meta_model(auto_class, cfg, torch_dtype)
+                if module is not None:
+                    self._hf_checkpoint = checkpoint
+        init_context = (
+            nullcontext
+            if module is not None
+            else get_init_weight_context_manager(
+                use_meta_tensor=not getattr(cfg.hf_config, "tie_word_embeddings", False), mesh=self.device_mesh
+            )
         )
-
         with init_context(), warnings.catch_warnings():
             warnings.simplefilter("ignore")
-
-            if self.model_config.model_type == "language_model":
-                auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
-
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
-                )
+            if cfg.model_type == "language_model":
+                if module is None:
+                    module = auto_class.from_pretrained(
+                        pretrained_model_name_or_path=cfg.local_path,
+                        torch_dtype=torch_dtype,
+                        config=cfg.hf_config,
+                        trust_remote_code=cfg.trust_remote_code,
+                    )
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
                 # talker / code2wav for Qwen3-Omni Thinker-only training).
@@ -395,6 +416,20 @@ class FSDPEngine(BaseEngine):
 
         return module
 
+    def _shard_and_load(self, module, shard, offload_policy):
+        checkpoint = self._hf_checkpoint
+        full_state = module.state_dict() if checkpoint is None else None
+        # FSDP2 wraps the module in place. Turbo can return a replacement root.
+        wrapped = shard(module)
+        if wrapped is not None:
+            module = wrapped
+        if checkpoint is None:
+            fsdp2_load_full_state_dict(module, full_state, cpu_offload=offload_policy)
+        else:
+            checkpoint.load(module, device=get_device_id(), cpu_offload=bool(offload_policy))
+            self._hf_checkpoint = None
+        return module
+
     def _build_fsdp_module(self, module):
         # TODO(ziheng): need to improve
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
@@ -481,9 +516,9 @@ class FSDPEngine(BaseEngine):
                 "offload_policy": offload_policy,
                 "reshard_after_forward": self.engine_config.reshard_after_forward,
             }
-            full_state = module.state_dict()
-            apply_fsdp2(module, fsdp_kwargs, self.engine_config)
-            fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
+            module = self._shard_and_load(
+                module, lambda m: apply_fsdp2(m, fsdp_kwargs, self.engine_config), offload_policy
+            )
         else:
             raise NotImplementedError(f"Unknown strategy {self.engine_config.strategy}")
 

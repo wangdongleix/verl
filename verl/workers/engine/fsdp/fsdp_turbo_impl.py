@@ -15,7 +15,6 @@
 import torch
 
 from verl.workers.engine.fsdp.models.monkey_patch import supports_packed_cu_seqlens
-from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
 
 from ..base import EngineRegistry
 from .transformer_impl import FSDPEngineWithLMHead
@@ -41,6 +40,12 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
         self._parallel_state = get_parallel_state()
         if self._is_cp_enabled():
             self._process_cp_config()
+
+    def _get_sharded_checkpoint(self):
+        plan = self.fsdp_turbo_config.quantization.quantization_plan
+        if plan.converters or plan.quant_recipe:
+            return None  # Quantization can replace parameters while wrapping.
+        return super()._get_sharded_checkpoint()
 
     def _build_module(self):
         from fsdp_turbo.models.utils import get_model_by_name
@@ -68,18 +73,16 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
     def _build_fsdp_module(self, module):
         from fsdp_turbo.fsdp_turbo import FSDPTurbo
 
-        full_state = module.state_dict()
-        module = FSDPTurbo(self.fsdp_turbo_config, module).model
-        self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
-            module
-        )
         offload_policy = None
         if self.engine_config.offload_policy or self.engine_config.forward_only:
             self._is_offload_param = False
             self._is_offload_optimizer = False
             offload_policy = True
             self._uses_fsdp2_cpu_offload_policy = True
-        fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+        module = self._shard_and_load(module, lambda m: FSDPTurbo(self.fsdp_turbo_config, m).model, offload_policy)
+        self.pass_packed_cu_seqlens = getattr(self, "pass_packed_cu_seqlens", False) or supports_packed_cu_seqlens(
+            module
+        )
 
         return module
 
