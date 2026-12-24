@@ -202,6 +202,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         self.peft_cls = peft_cls
         self.use_megatron_fsdp = use_megatron_fsdp
         self.rank = torch.distributed.get_rank()
+        self._checkpoint_barrier_group = None
 
         # ``use_dist_checkpointing`` selects Megatron shards for the ``model``
         # slot; HF weights always go through ``bridge`` when requested by
@@ -384,6 +385,28 @@ class MegatronCheckpointManager(BaseCheckpointManager):
             model_sharded_state_dict[key] = model.sharded_state_dict(metadata=model_metadata)
         return model_sharded_state_dict
 
+    def _checkpoint_barrier(self) -> None:
+        """Synchronize all ranks during checkpointing.
+
+        On Ascend NPU, use a dedicated world-wide HCCL process group with an explicit
+        device id so checkpoint barriers do not route through the default CPU/Gloo group
+        and trigger multi-node Gloo transport errors during large checkpoint saves.
+        """
+        if torch.distributed.is_initialized() and get_device_name() == "npu" and torch.distributed.get_world_size() > 1:
+            if self._checkpoint_barrier_group is None:
+                world_size = torch.distributed.get_world_size()
+                self._checkpoint_barrier_group = torch.distributed.new_group(
+                    ranks=list(range(world_size)), backend="hccl"
+                )
+            device = get_torch_device()
+            torch.distributed.barrier(
+                group=self._checkpoint_barrier_group,
+                device_ids=[device.current_device()],
+            )
+            device.synchronize()
+            return
+        torch.distributed.barrier()
+
     def _build_optimizer_state_dict(
         self,
         model_sharded_state_dict: dict,
@@ -397,7 +420,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         optimizer states to parameter shards.  It is consumed read-only and
         its entries do **not** appear in the returned dict.
         """
-        torch.distributed.barrier()
+        self._checkpoint_barrier()
         sharded_state_dict_kwargs = {"is_loading": is_loading}
         if metadata is not None and mcore_ge_014:
             sharded_state_dict_kwargs["metadata"] = metadata
@@ -411,7 +434,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
     def _build_extra_state_dict(self) -> dict:
         """Build the extra state dict (RNG states)."""
-        torch.distributed.barrier()
+        self._checkpoint_barrier()
         return {"rng_state": self.get_rng_state()}
 
     def _build_sharded_state_dict_metadata(self) -> dict:
@@ -1074,7 +1097,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
 
         if not self.checkpoint_config.async_save:
             assert async_save_request is None, "Async save request should be None when not using async save."
-            torch.distributed.barrier()
+            self._checkpoint_barrier()
 
         return async_save_request
 
@@ -1269,7 +1292,7 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         # ── 2. HF config / tokenizer (rank 0) ───────────────────────────────
         if self.should_save_hf_model:
             self._save_hf_config_and_tokenizer(local_path)
-            torch.distributed.barrier()
+            self._checkpoint_barrier()
 
         # ── 3. Save model weights in HF format via bridge ───────────────────
         if self.should_save_hf_model:
