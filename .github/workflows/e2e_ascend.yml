@@ -219,6 +219,12 @@ jobs:
               printf "%-16s %10.3f GiB\n", $1, $2/1048576
           }' /proc/meminfo
       - *initialize_coverage
+      - name: Test FSDP router replay and packed outputs on Ascend
+        run: |
+          python -c 'import torch; assert torch.npu.device_count() >= 2, "requires two Ascend NPUs"'
+          python -m scripts.ascend_pytest -q -x \
+            tests/workers/engine/fsdp/test_fsdp_router_replay_on_cpu.py \
+            tests/workers/engine/fsdp/test_packed_outputs_on_cpu.py
       - name: Running geo3k e2e training tests with GRPO on ASCEND NPU
         shell: python scripts/ci/coverage/collect.py run step-01 {0}
         run: |
