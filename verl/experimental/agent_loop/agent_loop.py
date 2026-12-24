@@ -28,6 +28,7 @@ and is designed to be fully replaceable by other agent frameworks such as:
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 import random
@@ -77,6 +78,33 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 DEFAULT_ROUTING_CACHE_SIZE = 10000
 KIMI_FULL_MODEL_ROUTE_SEMANTICS = "kimi_full_model_rows_v1"
+KIMI_FULL_MODEL_ROUTE_PAYLOAD_KEY = "kimi_full_r3_model_row_payload_v1"
+
+
+def validate_kimi_full_model_routes(
+    value: Any,
+    *,
+    topk: int,
+    layers: Optional[int] = None,
+) -> np.ndarray:
+    """Validate and copy Kimi K3 packed full-model R3 route bytes onto independent CPU storage."""
+    if isinstance(value, torch.Tensor):
+        if value.device.type != "cpu":
+            raise ValueError("Kimi full-model R3 route transport expects a CPU capture tensor")
+        value = value.detach().numpy()
+    if not isinstance(value, np.ndarray) or value.dtype != np.uint8:
+        raise TypeError("Kimi full-model R3 route transport requires packed uint8 bytes")
+    if value.ndim != 3 or value.shape[0] <= 0 or value.shape[-1] != 3 * topk:
+        raise ValueError(f"Invalid Kimi full-model R3 shape: {value.shape}, expected [rows>0, layers, {3 * topk}]")
+    if layers is not None and value.shape[1] != layers:
+        raise ValueError(f"Invalid Kimi full-model R3 layer count: {value.shape[1]} != {layers}")
+    # Independent C-contiguous copy prevents a reusable capture buffer from mutating in flight.
+    return np.array(value, dtype=np.uint8, order="C", copy=True)
+
+
+def fingerprint_kimi_route_payload(payload: np.ndarray) -> str:
+    """Compute SHA-256 hex digest over packed Kimi R3 uint8 route bytes."""
+    return hashlib.sha256(memoryview(payload).cast("B")).hexdigest()
 
 
 class AgentLoopMetrics(BaseModel):
@@ -818,7 +846,24 @@ class AgentLoopWorker:
         input_ids = torch.cat([prompt_output["input_ids"], response_output["input_ids"]], dim=1)
 
         routed_experts = None
-        if output.routed_experts is not None:
+        if output.routed_experts_source_semantics == KIMI_FULL_MODEL_ROUTE_SEMANTICS:
+            if not self.kimi_full_r3_topk or output.routed_experts is None:
+                raise ValueError("Kimi full-model R3 payload is missing or model top-k is not configured")
+            if KIMI_FULL_MODEL_ROUTE_PAYLOAD_KEY in output.extra_fields:
+                raise ValueError(f"Duplicate Kimi R3 transport field: {KIMI_FULL_MODEL_ROUTE_PAYLOAD_KEY}")
+            payload = validate_kimi_full_model_routes(output.routed_experts, topk=self.kimi_full_r3_topk)
+            output.extra_fields[KIMI_FULL_MODEL_ROUTE_PAYLOAD_KEY] = {
+                "semantics": KIMI_FULL_MODEL_ROUTE_SEMANTICS,
+                "topk": self.kimi_full_r3_topk,
+                "shape": list(payload.shape),
+                "sha256": fingerprint_kimi_route_payload(payload),
+                "payload": payload,
+            }
+        elif output.routed_experts is not None:
+            if output.routed_experts_source_semantics is not None:
+                raise ValueError(
+                    f"Unsupported routed_experts_source_semantics: {output.routed_experts_source_semantics!r}"
+                )
             total_length = input_ids.shape[1]
             length, layer_num, topk_num = output.routed_experts.shape
             if isinstance(output.routed_experts, np.ndarray):

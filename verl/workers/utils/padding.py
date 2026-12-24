@@ -12,12 +12,45 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
+
+import numpy as np
 import torch
 import torch.nn.functional as F
 from tensordict import TensorDict
 
 from verl.utils import tensordict_utils as tu
 from verl.utils.attention_utils import index_first_axis, unpad_input
+
+KIMI_FULL_MODEL_ROUTE_SEMANTICS = "kimi_full_model_rows_v1"
+KIMI_FULL_MODEL_ROUTE_PAYLOAD_KEY = "kimi_full_r3_model_row_payload_v1"
+
+
+def _unpack_kimi_full_model_routes(records: list[dict], batch_size: int) -> list[torch.Tensor]:
+    """Validate sidecar Kimi K3 full-model R3 records and convert them to CPU uint8 tensors."""
+    if not isinstance(records, list) or len(records) != batch_size:
+        raise ValueError("Kimi full-model R3 sidecar batch size does not match TensorDict batch size")
+    payloads: list[torch.Tensor] = []
+    for record in records:
+        if record.get("semantics") != KIMI_FULL_MODEL_ROUTE_SEMANTICS:
+            raise ValueError(f"Kimi R3 row-axis semantics changed in transit: {record.get('semantics')!r}")
+        topk = int(record["topk"])
+        raw = record["payload"]
+        if isinstance(raw, torch.Tensor):
+            if raw.device.type != "cpu":
+                raise ValueError("Kimi full-model R3 transport expects CPU tensors")
+            raw = raw.detach().numpy()
+        if not isinstance(raw, np.ndarray) or raw.dtype != np.uint8:
+            raise TypeError("Kimi full-model R3 transport requires packed uint8 bytes")
+        if raw.ndim != 3 or raw.shape[0] <= 0 or raw.shape[-1] != 3 * topk:
+            raise ValueError(f"Invalid Kimi full-model R3 shape: {raw.shape}")
+        payload = np.array(raw, dtype=np.uint8, order="C", copy=True)
+        expected_sha = record.get("sha256") or record.get("SHA256")
+        actual_sha = hashlib.sha256(memoryview(payload).cast("B")).hexdigest()
+        if list(payload.shape) != record.get("shape") or actual_sha != expected_sha:
+            raise ValueError("Kimi full-model R3 payload shape or SHA-256 checksum changed in transit")
+        payloads.append(torch.from_numpy(payload))
+    return payloads
 
 
 def left_right_2_no_padding(data: TensorDict) -> TensorDict:
@@ -40,6 +73,14 @@ def left_right_2_no_padding(data: TensorDict) -> TensorDict:
     assert "attention_mask" in data, "attention_mask is required in left-right padding data"
     assert "response_mask" in data, "response_mask is required in left-right padding data"
     assert "position_ids" in data, "position_ids is required in left-right padding data"
+
+    kimi_r3_payloads = None
+    if KIMI_FULL_MODEL_ROUTE_PAYLOAD_KEY in data:
+        if "routed_experts" in data:
+            raise ValueError("Both raw-token routed_experts and Kimi full-model R3 sidecar payload were supplied")
+        kimi_r3_records = tu.get(data, KIMI_FULL_MODEL_ROUTE_PAYLOAD_KEY)
+        kimi_r3_payloads = _unpack_kimi_full_model_routes(kimi_r3_records, len(data))
+        data.pop(KIMI_FULL_MODEL_ROUTE_PAYLOAD_KEY)
 
     input_ids = data.pop("input_ids")
     attention_mask = data["attention_mask"]
@@ -70,15 +111,19 @@ def left_right_2_no_padding(data: TensorDict) -> TensorDict:
     data["position_ids"] = position_ids_nested
     data["loss_mask"] = data["response_mask"]
 
-    routed_experts = data.get("routed_experts", None)
-    if routed_experts is not None and not routed_experts.is_nested:
-        if routed_experts.max() <= 255:
-            routed_experts = routed_experts.to(torch.uint8)
-        routed_experts_rmpad = index_first_axis(routed_experts.unsqueeze(-1).flatten(0, 1), indices)
-        routed_experts_nested = torch.nested.nested_tensor_from_jagged(
-            routed_experts_rmpad.squeeze(-1), offsets=cu_seqlens
-        )
-        data["routed_experts"] = routed_experts_nested
+    if kimi_r3_payloads is not None:
+        # ragged_idx=1 preserves each sample's image-expanded model-row axis without raw-token cropping.
+        data["routed_experts"] = tu.nested_tensor_from_tensor_list(kimi_r3_payloads, ragged_idx=1)
+    else:
+        routed_experts = data.get("routed_experts", None)
+        if routed_experts is not None and not routed_experts.is_nested:
+            if routed_experts.max() <= 255:
+                routed_experts = routed_experts.to(torch.uint8)
+            routed_experts_rmpad = index_first_axis(routed_experts.unsqueeze(-1).flatten(0, 1), indices)
+            routed_experts_nested = torch.nested.nested_tensor_from_jagged(
+                routed_experts_rmpad.squeeze(-1), offsets=cu_seqlens
+            )
+            data["routed_experts"] = routed_experts_nested
 
     # (bsz, seqlen, topk)
     teacher_logprobs = data.get("teacher_logprobs", None)
