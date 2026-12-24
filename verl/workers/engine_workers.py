@@ -15,7 +15,7 @@ import asyncio
 import functools
 import logging
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
@@ -900,9 +900,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # 1. resume rollout memory (weights were released during sleep)
         # sleep_level=1 (adapter mode) in SGLang never released weights, so do not resume them.
         # vLLM is different: its level-1 sleep goes through CuMemAllocator.sleep(offload_tags=("weights",))
-        rollout_config = self.config.rollout
-        rollout_name = rollout_config.get("name", "")
-        if rollout_name == "sglang":
+        is_sglang = self.config.rollout.get("name", "") == "sglang"
+        if is_sglang:
             resume_weights = self.config.rollout.free_cache_engine and getattr(self.rollout, "sleep_level", 2) != 1
         else:
             # vLLM: level-1 sleep still unmaps weights → must resume.
@@ -912,29 +911,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         log_gpu_memory_usage("After resume weights", logger=logger)
 
         # 2. determine if we need a base weight sync (adapter path only)
-        export_options = {"layered_summon": self.layered_summon}
-        if rollout_name == "vllm" and get_device_name() == "npu":
-            vllm_options = {
-                key.replace("-", "_"): value
-                for key, value in (rollout_config.get("engine_kwargs", {}).get("vllm") or {}).items()
-                if value is not None
-            }
-            additional = vllm_options.get("additional_config", {})
-            # A packed-local stream assumes each rank owns a fixed, contiguous range of experts.
-            if (
-                vllm_options.get("expert_placement_strategy", "linear") == "linear"
-                and not vllm_options.get("enable_eplb")
-                and isinstance(additional, Mapping)
-                and not additional.get("eplb_config")
-                and not any(key.startswith("additional_config.eplb_config") for key in vllm_options)
-            ):
-                export_options["rollout_layout"] = {
-                    "expert_parallel_size": rollout_config.expert_parallel_size or 1,
-                    "tensor_parallel_size": rollout_config.tensor_model_parallel_size,
-                    "data_parallel_size": rollout_config.data_parallel_size,
-                    "pipeline_model_parallel_size": rollout_config.pipeline_model_parallel_size,
-                }
-        per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(base_sync_done=True, **export_options)
+        per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
+            layered_summon=self.layered_summon, base_sync_done=True
+        )
 
         do_lora_base_sync = (
             not self.peft_merge and peft_config is not None and (self.lora_resync_base or not self.base_sync_done)
@@ -944,7 +923,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if do_lora_base_sync:
             # The FSDP exporter rejects layered_summon for a base export; Megatron ignores the flag.
             per_tensor_param_base, _base_peft_config = self.actor.engine.get_per_tensor_param(
-                base_sync_done=False, **export_options
+                layered_summon=self.layered_summon, base_sync_done=False
             )
             await self.rollout.update_weights(
                 per_tensor_param_base, peft_config=_base_peft_config, base_sync_done=False, global_steps=global_steps

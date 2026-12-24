@@ -14,7 +14,7 @@
 
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -54,21 +54,18 @@ def _check_weight_export(rank, rendezvous):
             torch.testing.assert_close(weights["alias"], full)
             assert "scratch" not in weights
 
-            layout = dict(
-                expert_parallel_size=2, tensor_parallel_size=2, data_parallel_size=1, pipeline_model_parallel_size=1
-            )
-            for target in (None, layout):
-                module.iter_checkpoint_weights = Mock(return_value=[("exported.scale", module.scale)])
-                stream, _ = engine.get_per_tensor_param(rollout_layout=target)
-                [(name, tensor)] = stream
-                assert name == "exported.scale" and tensor is module.scale
-
-                (state,), options = module.iter_checkpoint_weights.call_args
+            def export(state, *, device):
+                assert device == torch.device("cpu")
                 assert state.keys() == {"weight", "alias", "scale"}
                 assert state["weight"] is state["alias"] is module.weight
                 torch.testing.assert_close(state["weight"].to_local(), full.chunk(2)[rank])
                 assert state["scale"] is module.scale
-                assert options == {"device": device, "rollout_layout": target}
+                yield "exported.scale", state["scale"]
+
+            module.iter_checkpoint_weights = export
+            stream, _ = engine.get_per_tensor_param()
+            [(name, tensor)] = stream
+            assert name == "exported.scale" and tensor is module.scale
     finally:
         dist.destroy_process_group()
 
