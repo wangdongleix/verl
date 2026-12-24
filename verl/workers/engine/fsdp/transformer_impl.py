@@ -1070,7 +1070,7 @@ class FSDPEngine(BaseEngine):
                 # restores the un-merged base weights on exit, so tensors must be
                 # materialized while the context is still open (inside the generator).
                 # Materializing after exit silently sends base weights without adapters.
-                return self._merged_lora_per_tensor_param(rollout_layout=kwargs.get("rollout_layout")), None
+                return self._merged_lora_per_tensor_param(), None
         else:
             params = self._get_parameter_export()
 
@@ -1084,9 +1084,7 @@ class FSDPEngine(BaseEngine):
         if peft_config is not None and base_sync_done:
             per_tensor_param = params.items()
         elif callable(native_export := getattr(self.module, "iter_checkpoint_weights", None)):
-            per_tensor_param = native_export(
-                params, device=get_device_id(), rollout_layout=kwargs.get("rollout_layout")
-            )
+            per_tensor_param = native_export(params, device=get_device_id())
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
             per_tensor_param = (
@@ -1101,7 +1099,7 @@ class FSDPEngine(BaseEngine):
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
 
-    def _merged_lora_per_tensor_param(self, rollout_layout=None):
+    def _merged_lora_per_tensor_param(self):
         """Stream merged (base + LoRA) weights for rollout weight sync.
 
         ``state_dict()`` returns tensors that alias the live FSDP parameter
@@ -1120,7 +1118,7 @@ class FSDPEngine(BaseEngine):
                 params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
                 for name, param in params.items():
                     if callable(native_export):
-                        weights = native_export({name: param}, device=device, rollout_layout=rollout_layout)
+                        weights = native_export({name: param}, device=device)
                     else:
                         tensor = (
                             param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param

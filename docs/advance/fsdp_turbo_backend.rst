@@ -427,8 +427,8 @@ The script wraps each decoder layer as an FSDP unit so Ulysses can find
 ``chunk_kda`` in the module that defines the attention class. Routed experts
 keep their separate EP and expert FSDP plan.
 
-Models with packed experts can implement ``iter_checkpoint_weights`` to consume
-local DTensors before a full gather. Separate rollout workers receive Hugging
-Face weights one expert projection at a time. Colocated Ascend vLLM can request
-rank-local packed experts with linear placement, no load balancing, PP=1 and
-EP=TP×DP. Other models retain the standard export path.
+Models with packed experts can implement ``iter_checkpoint_weights(params, *, device)``
+to export Hugging Face weights directly from local DTensors. Kimi K3 gathers one
+projection per expert group at a time. Colocated and separate rollout workers
+receive the same globally numbered expert weights through their respective
+transports. The inference engine selects the experts and tensor slices it owns.
