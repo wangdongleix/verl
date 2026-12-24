@@ -930,6 +930,15 @@ class FSDPEngine(BaseEngine):
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(self.optimizer)
 
+    def _get_parameter_export(self):
+        """Collect state without staging policy-managed FSDP2 parameters."""
+        native_export = callable(getattr(self.module, "iter_checkpoint_weights", None))
+        if fsdp_version(self.module) == 2 and native_export:
+            from .utils.hf_checkpoint import _physical_state
+
+            return _physical_state(self.module)
+        return self.module.state_dict()
+
     def get_per_tensor_param_shard(self, **kwargs):
         """Like :meth:`get_per_tensor_param`, but yields each rank's *local* FSDP shard
         ``(name, local_flat_shard_bf16, ShardSpec)`` instead of all-gathering the full
@@ -944,7 +953,7 @@ class FSDPEngine(BaseEngine):
         _needs_staging = fsdp_version(self.module) == 1
         if _needs_staging and not self._uses_fsdp2_cpu_offload_policy:
             load_fsdp_model_to_gpu(self.module)
-        params = self.module.state_dict()
+        params = self._get_parameter_export()
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
         if _needs_staging and self._is_offload_param:
             offload_fsdp_model_to_cpu(self.module)
@@ -960,15 +969,25 @@ class FSDPEngine(BaseEngine):
                 if p.is_floating_point():
                     p = p.to(torch.bfloat16, non_blocking=True)
                 local = p.to_local() if hasattr(p, "to_local") else p
-                yield name, local.reshape(-1), spec
+                # ``named_parameters`` preserves autograd-connected live
+                # handles.  The old state_dict path detached them implicitly;
+                # detach only after device staging so CPUOffloadPolicy never
+                # sees the invalid CPU-wrapper/NPU-storage combination.
+                yield name, local.reshape(-1).detach(), spec
 
         return _gen(), None
 
     def _hf_delta_entry(self, name, spec, place, lidx, lval):
-        """Per-param HF delta entry builder: this engine handles DTensor identity
-        params only (weight name == HF name, coordinates translate). EP/converter
-        specs are the veomni engine's business -- it overrides this hook."""
+        """Translate model-owned packed parameters before the standard identity mapping."""
         from ..utils import _hf_entry_identity
+
+        native_map = getattr(self.module, "map_checkpoint_indices", None)
+        if native_map is not None:
+            from ..spec import translate_flat_indices
+
+            entry = native_map(name, spec.full_shape, translate_flat_indices(lidx, place), lval)
+            if entry is not None:
+                return entry
 
         if spec.to_hf_chunk is not None:
             raise NotImplementedError(
@@ -1051,9 +1070,9 @@ class FSDPEngine(BaseEngine):
                 # restores the un-merged base weights on exit, so tensors must be
                 # materialized while the context is still open (inside the generator).
                 # Materializing after exit silently sends base weights without adapters.
-                return self._merged_lora_per_tensor_param(), None
+                return self._merged_lora_per_tensor_param(rollout_layout=kwargs.get("rollout_layout")), None
         else:
-            params = self.module.state_dict()
+            params = self._get_parameter_export()
 
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
 
@@ -1064,6 +1083,10 @@ class FSDPEngine(BaseEngine):
 
         if peft_config is not None and base_sync_done:
             per_tensor_param = params.items()
+        elif callable(native_export := getattr(self.module, "iter_checkpoint_weights", None)):
+            per_tensor_param = native_export(
+                params, device=get_device_id(), rollout_layout=kwargs.get("rollout_layout")
+            )
         else:
             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
             per_tensor_param = (
@@ -1078,7 +1101,7 @@ class FSDPEngine(BaseEngine):
         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
         return per_tensor_param, peft_config_dict
 
-    def _merged_lora_per_tensor_param(self):
+    def _merged_lora_per_tensor_param(self, rollout_layout=None):
         """Stream merged (base + LoRA) weights for rollout weight sync.
 
         ``state_dict()`` returns tensors that alias the live FSDP parameter
@@ -1090,19 +1113,26 @@ class FSDPEngine(BaseEngine):
         has exited would silently send base weights without the adapters.
         """
         device = get_device_id()
+        native_export = getattr(self.module, "iter_checkpoint_weights", None)
         try:
             with merged_lora_context(self.module, backup_adapters=True):
-                params = normalize_peft_param_name(self.module.state_dict())
+                params = normalize_peft_param_name(self._get_parameter_export())
                 params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
                 for name, param in params.items():
-                    yield (
-                        name,
-                        param.to(device, non_blocking=True).full_tensor().to(torch.bfloat16, non_blocking=True)
-                        if isinstance(param, DTensor)
-                        # clone: plain tensors also alias module storage, and bucketed
-                        # senders may flush after the restore has already run
-                        else param.detach().clone(),
-                    )
+                    if callable(native_export):
+                        weights = native_export({name: param}, device=device, rollout_layout=rollout_layout)
+                    else:
+                        tensor = (
+                            param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param
+                        )
+                        weights = ((name, tensor),)
+                    # Buckets may outlive the merge context. Each tensor must own its storage.
+                    for export_name, tensor in weights:
+                        if isinstance(param, DTensor):
+                            tensor = tensor.to(torch.bfloat16, non_blocking=True, copy=True)
+                        else:
+                            tensor = tensor.detach().clone()
+                        yield export_name, tensor
         finally:
             log_gpu_memory_usage("Before offload_fsdp_model_to_cpu", logger=logger)
             if self._is_offload_param:
