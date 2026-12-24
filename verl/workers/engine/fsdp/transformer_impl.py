@@ -827,6 +827,17 @@ class FSDPEngine(BaseEngine):
         """
         super().to(device=device, model=model, optimizer=optimizer, grad=grad)
 
+        if self._uses_fsdp2_cpu_offload_policy:
+            if device == "cpu" and model:
+                offload_fsdp_model_to_cpu(self.module)
+                # FSDP stages parameters, not ordinary RoPE/vision buffers.
+                # Keep buffers ready for the next forward while parking shards.
+                for buffer in self.module.buffers():
+                    buffer.data = buffer.to(get_device_id(), non_blocking=True)
+            if device == "cpu" and optimizer and self.optimizer is not None:
+                offload_fsdp_optimizer(self.optimizer)
+            return
+
         if self.engine_config.forward_only:
             # force cpu_offload
             return
@@ -1124,14 +1135,21 @@ class EngineEvalModeCtx(BaseEngineCtx):
         set_ulysses_sequence_parallel_group(self.prev_sp_group)
 
         # https://pytorch.org/docs/stable/notes/fsdp.html#fsdp-notes
-        # unshard the root FSDP module
-        if self.engine.engine_config.fsdp_size > 1:
-            if fsdp_version(self.engine.module) == 1:
-                self.engine.module._handle.reshard(True)
-            elif fsdp_version(self.engine.module) == 2:
-                self.engine.module.reshard()
+        # Reshard every FSDP unit before leaving eval. FSDPModule.reshard() is
+        # explicitly non-recursive, so calling it only on the root leaves nested
+        # all-gather storage alive and carries the old-logprob forward peak into
+        # the following actor backward. Traverse children first, then the root.
+        version = fsdp_version(self.engine.module)
+        if version == 1 and self.engine.engine_config.fsdp_size > 1:
+            self.engine.module._handle.reshard(True)
+        elif version == 2:
+            for module in reversed(list(self.engine.module.modules())):
+                if isinstance(module, FSDPModule):
+                    module.reshard()
 
         super().__exit__(exc_type, exc_value, traceback)
+        if self.engine._uses_fsdp2_cpu_offload_policy and not self.disable_auto_offload:
+            self.engine.to(device="cpu", model=True, optimizer=False, grad=False)
 
 
 class EngineTrainModeCtx(BaseEngineCtx):
@@ -1151,6 +1169,8 @@ class EngineTrainModeCtx(BaseEngineCtx):
         if self.zero_grad_on_exit or exc_type is not None:
             self.engine.optimizer_zero_grad()
         super().__exit__(exc_type, exc_value, traceback)
+        if self.engine._uses_fsdp2_cpu_offload_policy and not self.disable_auto_offload:
+            self.engine.to(device="cpu", model=True, optimizer=True, grad=True)
 
 
 @EngineRegistry.register(model_type="language_model", backend=["fsdp", "fsdp2"], device=["cuda", "npu"])
