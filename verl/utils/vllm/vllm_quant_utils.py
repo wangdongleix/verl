@@ -30,6 +30,7 @@ dispatch below stays unconditional.
 
 import importlib.metadata
 import logging
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
@@ -307,6 +308,24 @@ def refresh_rocm_attention_weight_caches(model):
             module._dsv4_wo_a_bf16 = live
 
 
+_VALID_NPU_MX_ROUND_MODES = ("rint", "round")
+
+
+def _get_npu_mx_quant_round_mode() -> str:
+    """Return the rounding mode for ``torch_npu.npu_dynamic_mx_quant``.
+
+    Defaults to ``"rint"`` (IEEE-754 ties-to-even) to stay aligned with
+    TransformerEngineNPU training quantization. Can be overridden via
+    ``VERL_NPU_MX_QUANT_ROUND_MODE`` (``"rint"`` or ``"round"``).
+    """
+    round_mode = os.environ.get("VERL_NPU_MX_QUANT_ROUND_MODE", "rint").strip().lower()
+    if round_mode not in _VALID_NPU_MX_ROUND_MODES:
+        raise ValueError(
+            f"Unsupported VERL_NPU_MX_QUANT_ROUND_MODE={round_mode!r}; expected one of {_VALID_NPU_MX_ROUND_MODES}."
+        )
+    return round_mode
+
+
 def quant_weights(weights, model, quant_config, dtype=torch.bfloat16):
     """Quantize weights to FP8 format using a memory-efficient generator.
 
@@ -328,8 +347,11 @@ def quant_weights(weights, model, quant_config, dtype=torch.bfloat16):
     fp8_state.seen_params.clear()
     fp8_state.fp8_param_names.clear()
     is_mxfp8_npu = is_mxfp8_vllm_ascend(quant_config)
+    npu_mx_round_mode = None
     if is_mxfp8_npu:
         import torch_npu
+
+        npu_mx_round_mode = _get_npu_mx_quant_round_mode()
     for k, v in weights:
         if not is_fp8_weight(k, model):
             yield (k, v)
@@ -342,6 +364,7 @@ def quant_weights(weights, model, quant_config, dtype=torch.bfloat16):
             param_lp, param_scale = torch_npu.npu_dynamic_mx_quant(
                 v.to(dtype),
                 axis=-1,
+                round_mode=npu_mx_round_mode,
                 dst_type=torch_npu.float8_e4m3fn,
             )
             param_scale = param_scale.flatten(-2, -1)

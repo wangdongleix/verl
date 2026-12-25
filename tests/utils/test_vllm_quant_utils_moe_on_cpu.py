@@ -238,3 +238,49 @@ def test_old_vllm_fusedmoe_class_still_supported():
     mod.fp8_state.seen_params.clear()
     mod.fp8_state.fp8_param_names.clear()
     assert mod.is_fp8_weight("model.layers.0.mlp.experts.0.gate_proj.weight", model) is True
+
+
+def test_npu_mx_quant_round_mode_defaults_to_rint_and_respects_env(monkeypatch):
+    """NPU MXFP8 quantization defaults to IEEE-754 ties-to-even ('rint') and allows override."""
+    import pytest
+
+    mod, ns = _load_quant_utils(fused_moe_is_function=True)
+    monkeypatch.delenv("VERL_NPU_MX_QUANT_ROUND_MODE", raising=False)
+    assert mod._get_npu_mx_quant_round_mode() == "rint"
+
+    monkeypatch.setenv("VERL_NPU_MX_QUANT_ROUND_MODE", "round")
+    assert mod._get_npu_mx_quant_round_mode() == "round"
+
+    monkeypatch.setenv("VERL_NPU_MX_QUANT_ROUND_MODE", "invalid_mode")
+    with pytest.raises(ValueError, match="Unsupported VERL_NPU_MX_QUANT_ROUND_MODE"):
+        mod._get_npu_mx_quant_round_mode()
+
+    # Exercise quant_weights NPU MXFP8 path with a mocked torch_npu module.
+    calls = []
+    fake_torch_npu = _make_module("torch_npu")
+    fake_torch_npu.float8_e4m3fn = torch.float8_e4m3fn
+
+    def _fake_dynamic_mx_quant(tensor, *, axis, round_mode, dst_type):
+        calls.append({"axis": axis, "round_mode": round_mode, "dst_type": dst_type})
+        return torch.zeros_like(tensor, dtype=torch.uint8), torch.zeros((tensor.shape[0], 1, 1), dtype=torch.uint8)
+
+    fake_torch_npu.npu_dynamic_mx_quant = _fake_dynamic_mx_quant
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    monkeypatch.setattr(mod, "is_mxfp8_vllm_ascend", lambda _cfg: True)
+    monkeypatch.setattr(mod, "is_deepseek_v4_model", lambda _m: False)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+
+    model = _build_model(ns, moe_dtype=torch.float8_e4m3fn)
+    weight = torch.randn(4, 32, dtype=torch.bfloat16)
+
+    monkeypatch.delenv("VERL_NPU_MX_QUANT_ROUND_MODE", raising=False)
+    out = list(mod.quant_weights([("model.layers.0.self_attn.q_proj.weight", weight)], model, object()))
+    assert [k for k, _ in out] == [
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.self_attn.q_proj.weight_scale",
+    ]
+    assert calls[-1]["round_mode"] == "rint"
+
+    monkeypatch.setenv("VERL_NPU_MX_QUANT_ROUND_MODE", "round")
+    list(mod.quant_weights([("model.layers.0.self_attn.q_proj.weight", weight)], model, object()))
+    assert calls[-1]["round_mode"] == "round"
