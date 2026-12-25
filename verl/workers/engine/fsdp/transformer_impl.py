@@ -978,16 +978,10 @@ class FSDPEngine(BaseEngine):
         return _gen(), None
 
     def _hf_delta_entry(self, name, spec, place, lidx, lval):
-        """Translate model-owned packed parameters before the standard identity mapping."""
+        """Per-param HF delta entry builder: this engine handles DTensor identity
+        params only (weight name == HF name, coordinates translate). EP/converter
+        specs are the veomni engine's business -- it overrides this hook."""
         from ..utils import _hf_entry_identity
-
-        native_map = getattr(self.module, "map_checkpoint_indices", None)
-        if native_map is not None:
-            from ..spec import translate_flat_indices
-
-            entry = native_map(name, spec.full_shape, translate_flat_indices(lidx, place), lval)
-            if entry is not None:
-                return entry
 
         if spec.to_hf_chunk is not None:
             raise NotImplementedError(
