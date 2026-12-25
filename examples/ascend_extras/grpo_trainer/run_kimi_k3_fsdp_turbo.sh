@@ -172,7 +172,6 @@ TRAINER_CONFIG=(
 MODEL_CONFIG=(
     "actor_rollout_ref.model.path=${model_path}"
     actor_rollout_ref.model.trust_remote_code=True
-    "+actor_rollout_ref.model.override_config.text_config.mlp_chunk_tokens=${VERL_KIMI_MLP_CHUNK_TOKENS:-128}"
     actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.enable_gradient_checkpointing=False
 )
