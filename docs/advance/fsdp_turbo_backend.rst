@@ -412,23 +412,3 @@ option. Sharded loading bypasses
 ``get_hf_weight_slice_loader`` for those conversions. The checkpoint supplies
 persistent buffers. The model must initialize nonpersistent buffers.
 Training checkpoint resume is unchanged.
-
-Kimi K3 rollout and training
-----------------------------
-
-The example in ``examples/ascend_extras/grpo_trainer/run_kimi_k3_fsdp_turbo.sh``
-enables sharded loading for both roles. It reads the router expert count from
-``text_config.num_experts`` and enables R3 on the actor. Explicit
-``turbo_config.model.attn_implementation`` settings also apply under Ulysses.
-When ``TURBO_CP_SIZE`` exceeds one, the script sets ``turbo_config.module_patches``
-for both actor and reference models so Kimi fuses image and text features before
-splitting the sequence. At size one both roles use the original model forward.
-The script wraps each decoder layer as an FSDP unit so Ulysses can find
-``chunk_kda`` in the module that defines the attention class. Routed experts
-keep their separate EP and expert FSDP plan.
-
-Models with packed experts can implement ``iter_checkpoint_weights(params, *, device)``
-to export Hugging Face weights directly from local DTensors. Kimi K3 gathers one
-projection per expert group at a time. Colocated and separate rollout workers
-receive the same globally numbered expert weights through their respective
-transports. The inference engine selects the experts and tensor slices it owns.
