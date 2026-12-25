@@ -28,15 +28,12 @@ case "$run_mode" in
         nnodes=1
         npus_per_node=${NPUS_PER_NODE:-8}
         rollout_tp_default=$npus_per_node
-        mc2_hierarchy_comm_default=False
         ;;
     multinode)
         nnodes=${NNODES:?set by ray_start_multi_nodes.sh}
         ((nnodes >= 2)) || { echo "multinode mode requires at least two nodes" >&2; exit 2; }
         npus_per_node=${NPUS_PER_NODE:-16}
-        # Cross-supernode rollout uses TP16 and hierarchical MC2 communication.
         rollout_tp_default=16
-        mc2_hierarchy_comm_default=True
         ;;
     *) echo "Unsupported KIMI_RUN_MODE: $run_mode" >&2; exit 2 ;;
 esac
@@ -46,7 +43,6 @@ turbo_ep_size=${TURBO_EP_SIZE:-$npus_per_node}
 turbo_cp_size=${TURBO_CP_SIZE:-1}
 ((turbo_cp_size > 0)) || { echo "TURBO_CP_SIZE must be positive" >&2; exit 2; }
 rollout_tp_size=${ROLLOUT_TP:-$rollout_tp_default}
-mc2_hierarchy_comm=${VLLM_ASCEND_ENABLE_MC2_HIERARCHY_COMM:-$mc2_hierarchy_comm_default}
 rollout_dp_size=${ROLLOUT_DP:-1}
 rollout_ep_size=$((rollout_tp_size * rollout_dp_size))
 if ((turbo_ep_size <= 0 || rollout_tp_size <= 0 || rollout_dp_size <= 0 || turbo_fsdp_size % turbo_ep_size != 0 || turbo_fsdp_size % rollout_ep_size != 0)); then
@@ -193,7 +189,6 @@ ROLLOUT_CONFIG=(
     +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.rl_config.enabled=True
     # Ascend main reads these from additional_config, not the legacy env vars.
     "+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.enable_flashcomm1=${VLLM_ASCEND_ENABLE_FLASHCOMM:-1}"
-    "+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.enable_mc2_hierarchy_comm=${mc2_hierarchy_comm}"
     "+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode=${VLLM_ASCEND_ENABLE_NZ:-0}"
     +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.kimi_training_backend=fsdpturbo
     +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.kimi_training_causal_conv1d=True
@@ -225,7 +220,6 @@ case "${rollout_enforce_eager,,}" in
             +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode=FULL_DECODE_ONLY
             '+actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes=[1,2,4,8,16]'
             +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.max_cudagraph_capture_size=16
-            +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.rl_config.sleep_mode_extra_cleanup=False
         )
         ;;
 esac
