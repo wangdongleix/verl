@@ -258,7 +258,7 @@ for role in actor ref; do
     if ((turbo_cp_size > 1)); then
         FSDP_CONFIG+=(
             "+$prefix.fsdp_config.turbo_config.module_patches=[{target:modeling_kimi_k3.KimiK3ForConditionalGeneration.forward,replacement:fsdp_turbo.models.kimi.kimi_k3.kimi_k3_cp.kimi_k3_model_forward}]"
-            "+$prefix.fsdp_config.turbo_config.distributed.cp_plan.ulysses_function_patches=[{target_functions:[modeling_kimi_linear.KimiMLAAttention._attend],type:full_attention},{target_functions:[modeling_kimi_linear.KimiDeltaAttention.forward],type:kda}]"
+            "+$prefix.fsdp_config.turbo_config.distributed.cp_plan.ulysses_function_patches=[{target_functions:[modeling_kimi_linear.dispatch_attention],type:full_attention},{target_functions:[modeling_kimi_linear.KimiDeltaAttention.forward],type:kda}]"
         )
     fi
 done
