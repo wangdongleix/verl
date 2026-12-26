@@ -35,7 +35,6 @@ from verl.utils.distributed.determinism import enable_batch_invariance, enable_f
 from verl.utils.distributed.device import get_device_id, get_device_name
 from verl.utils.misc.py_functional import convert_to_regular_types
 from verl.utils.profiler import log_gpu_memory_usage
-from verl.utils.router_replay import build_r3_replay_mask
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.tensor.seqlen_balancing import ceildiv
@@ -1349,21 +1348,6 @@ class FSDPEngineWithLMHead(FSDPEngine):
 
         model_inputs.update(multi_modal_inputs)
         model_inputs.update(extra_args)
-
-        # Turbo owns replay in its subclass. VeOmni also uses this method for R2.
-        if tu.get_non_tensor_data(micro_batch, "enable_routing_replay", default=False) and getattr(
-            self.engine_config, "strategy", None
-        ) in ("fsdp", "fsdp2"):
-            routes = micro_batch["routed_experts"]
-            layers, topk = routes.shape[-2:]
-            mask = build_r3_replay_mask(input_ids, micro_batch["response_mask"])
-            routes, _ = pad_packed_inputs(routes.values().flatten(1).T, None, static_pad_size)
-            mask, _ = pad_packed_inputs(mask.values().unsqueeze(0), None, static_pad_size)
-            if self.use_ulysses_sp:
-                prepare = ulysses_pad if is_vlm_model else ulysses_pad_and_slice_inputs
-                routes, _, _ = prepare(routes, sp_size=self.ulysses_sequence_parallel_size)
-                mask, _, _ = prepare(mask, sp_size=self.ulysses_sequence_parallel_size)
-            model_inputs.update(routed_experts=routes.T.reshape(1, -1, layers, topk), router_replay_mask=mask)
 
         return model_inputs, output_args
 
