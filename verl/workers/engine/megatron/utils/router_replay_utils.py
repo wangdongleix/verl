@@ -36,7 +36,6 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
 from verl.utils.distributed.device import get_device_name
-from verl.utils.router_replay import build_r3_replay_mask as build_r3_replay_mask
 from verl.workers.engine.megatron.models.util import (
     get_thd_quant_align_size,
     postprocess_packed_seqs,
@@ -381,6 +380,25 @@ def merge_router_topk_indices(
             )
             layers_topk_idx = layers_topk_idx.view(torch.int16)
         mini_layer_topk_idx_list.append(layers_topk_idx.cpu())
+
+
+def build_r3_replay_mask(input_ids: torch.Tensor, response_mask: torch.Tensor) -> torch.Tensor:
+    """Build a full-sequence replay mask for rollout-captured routes.
+
+    Response logprobs are read from shifted model rows, but those rows attend to
+    earlier hidden states whose MoE routing also affects the result. Replay every
+    causal row that can influence response logprobs and skip only the final
+    response row, whose logits are not used by ``no_padding_2_padding``.
+    """
+    total_lens = input_ids.offsets().diff()
+    response_lens = response_mask.sum(dim=-1).to(device=total_lens.device, dtype=total_lens.dtype)
+    bs = total_lens.size(0)
+    values = torch.tensor([True, False], dtype=torch.bool, device=total_lens.device).repeat(bs)
+    replay_lens = torch.where(response_lens > 0, total_lens - 1, torch.zeros_like(total_lens))
+    suffix_lens = total_lens - replay_lens
+    counts = torch.stack([replay_lens, suffix_lens], dim=1).flatten()
+    mask_values = torch.repeat_interleave(values, counts)
+    return torch.nested.nested_tensor_from_jagged(mask_values, offsets=input_ids.offsets())
 
 
 def align_r3_router_replay_data(layers_topk_idx: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
