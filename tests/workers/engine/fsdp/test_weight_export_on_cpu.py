@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import contextmanager
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
@@ -74,35 +75,28 @@ def test_fsdp2_exports_full_weights_or_delegates_local_shards(tmp_path):
     torch.multiprocessing.spawn(_check_weight_export, args=(str(tmp_path / "weight_export"),), nprocs=2)
 
 
-def test_merged_lora_hf_export_preserves_packed_expert_keys():
+@pytest.mark.parametrize("native", [False, True])
+def test_merged_lora_export_owns_weights_after_restore(monkeypatch, native):
     module = torch.nn.Module()
     module.layer = torch.nn.Module()
     module.layer.mlp = torch.nn.Module()
     module.layer.mlp.experts = torch.nn.Module()
-    packed = torch.nn.Parameter(torch.zeros(2, 4, 3))
+    packed = torch.nn.Parameter(torch.ones(2, 4, 3))
     module.layer.mlp.experts.gate_up_proj = packed
-    engine = FSDPEngine.__new__(FSDPEngine)
+    key = "layer.mlp.experts.gate_up_proj"
+    if native:
+        module.iter_checkpoint_weights = lambda state, *, device: [("exported.weight", state[key])]
+    engine = object.__new__(FSDPEngine)
     engine.module = module
     engine._is_lora = True
     engine._is_offload_param = False
-    engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_moe"))
+    monkeypatch.setattr(transformer_impl, "get_device_id", lambda: torch.device("cpu"))
+    monkeypatch.setattr(transformer_impl, "merged_lora_context", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(transformer_impl, "log_gpu_memory_usage", lambda *args, **kwargs: None)
 
-    @contextmanager
-    def merge(*args, **kwargs):
-        with torch.no_grad():
-            packed.add_(1)
-            try:
-                yield
-            finally:
-                packed.sub_(1)
-
-    with (
-        patch.object(transformer_impl, "merged_lora_context", merge),
-        patch.object(transformer_impl, "get_device_id", return_value=torch.device("cpu")),
-        patch.object(transformer_impl, "log_gpu_memory_usage"),
-    ):
-        stream, _ = engine._get_hf_export_per_tensor_param()
-        weights = dict(stream)
-    assert weights.keys() == module.state_dict().keys()
-    torch.testing.assert_close(weights["layer.mlp.experts.gate_up_proj"], torch.ones_like(packed))
-    torch.testing.assert_close(packed, torch.zeros_like(packed))
+    stream, _ = engine._get_hf_export_per_tensor_param()
+    weights = dict(stream)
+    torch.nn.init.zeros_(packed)  # Restore the base weights before a bucket flush.
+    name = "exported.weight" if native else key
+    assert weights.keys() == {name}
+    torch.testing.assert_close(weights[name], torch.ones_like(packed))
