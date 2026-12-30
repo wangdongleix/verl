@@ -167,6 +167,7 @@ TRAINER_CONFIG=(
 
 MODEL_CONFIG=(
     "actor_rollout_ref.model.path=${model_path}"
+    +actor_rollout_ref.model.override_config.enable_train_infer_consistency=True
     actor_rollout_ref.model.trust_remote_code=True
     actor_rollout_ref.model.use_remove_padding=True
     actor_rollout_ref.model.enable_gradient_checkpointing=False
